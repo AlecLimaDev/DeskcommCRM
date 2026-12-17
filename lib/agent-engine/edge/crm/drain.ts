@@ -18,6 +18,7 @@ import type pg from 'pg';
 import type { Logger } from '../../obs/logger';
 import { enqueueJob } from '../../queue/queue';
 import { TIPOS_DERIVAVEIS, DERIVACAO_TERMINADA } from '@/lib/messaging/media/derivable';
+import { inboundIsCurrent } from '../../agent/inbound-current';
 
 const DRAIN_CONSUMER = 'agent-engine';
 
@@ -212,6 +213,15 @@ async function processEvent(
     return 'processado';
   }
 
+  if (!(await inboundIsCurrent(pool, {
+    organizationId: event.organization_id,
+    conversationId: p.conversation_id,
+    messageId: p.inbound_message_id,
+  }))) {
+    log.info('drain: inbound superado ou respondido — sem novo turno', { event_id: event.id });
+    return 'processado';
+  }
+
   // Mídia ainda virando texto: ESPERAR. Sem isto o turno era despachado no mesmo
   // instante em que a mensagem chegava, enquanto o áudio ainda estava sendo
   // baixado e transcrito — e o cliente recebia "recebi seu áudio, mas não
@@ -247,15 +257,21 @@ async function processEvent(
     });
   }
 
-  // Coalescência: já existe job PENDING futuro deste contato → esta mensagem
-  // entra de carona (o turno lê o histórico completo). Evento vira done.
+  // Reinicia a espera a cada mensagem e atualiza o evento que o turno atende.
+  // Inclui pendentes vencidos atrás de um turno em execução, e isola conversa/canal.
   if (knobs.debounceMs > 0) {
     const { rows: pendingRows } = await pool.query<{ id: string }>(
-      `select id from job_queue
-       where organization_id = $1 and contact_id = $2
-         and kind = 'inbound_turn' and status = 'pending' and run_after > now()
-       limit 1`,
-      [event.organization_id, p.contact_id],
+      `update job_queue set run_after=now()+make_interval(secs=>$5/1000.0),
+         payload=payload || jsonb_build_object('inbound_message_id',$6::text,'crm_event_id',$7::text)
+       where id=(select id from job_queue
+         where organization_id=$1 and contact_id=$2
+           and payload->>'conversation_id'=$3 and payload->>'channel_session_id'=$4
+           and kind='inbound_turn' and status='pending'
+         order by created_at limit 1 for update)
+         and organization_id=$1 and status='pending'
+       returning id`,
+      [event.organization_id, p.contact_id, p.conversation_id, p.channel_session_id,
+        knobs.debounceMs, p.inbound_message_id, event.id],
     );
     if (pendingRows[0]) {
       log.info('drain: rajada coalescida em job pendente', {

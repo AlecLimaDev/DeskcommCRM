@@ -96,6 +96,15 @@ beforeAll(async () => {
     [SESSION, ORG, WAHA_SESSION_NAME],
   );
   await pool.query(
+    `insert into channel_session_health
+       (organization_id, channel_session_id, status, status_changed_at, health_hold_active, health_released_at)
+     values ($1, $2, 'STARTING', now() - interval '5 minutes', false, now())
+     on conflict (organization_id, channel_session_id) do update
+       set status='STARTING', status_changed_at=excluded.status_changed_at,
+           health_hold_active=false, health_hold_reason=null, health_released_at=excluded.health_released_at`,
+    [ORG, SESSION],
+  );
+  await pool.query(
     `insert into conversations (id, organization_id, contact_id, channel_session_id, status, is_group)
      values ($1, $2, $3, $4, 'open', false) on conflict (id) do nothing`,
     [CONV, ORG, CONTACT, SESSION],
@@ -130,10 +139,14 @@ describe("4A-2 — watchdog reconcilia o espelho e reenvia queued", () => {
     expect(fixed).toBeGreaterThanOrEqual(1);
 
     const { rows } = await pool.query(
-      "select status from channel_sessions where id = $1",
+      `select s.status, h.status as health_status
+       from channel_sessions s
+       join channel_session_health h on h.channel_session_id=s.id and h.organization_id=s.organization_id
+       where s.id = $1`,
       [SESSION],
     );
     expect(rows[0]!.status).toBe("WORKING");
+    expect(rows[0]!.health_status).toBe("WORKING");
   });
 
   it("redrive: a queued sai sent COM external_id (shape NOWEB parseado)", async () => {

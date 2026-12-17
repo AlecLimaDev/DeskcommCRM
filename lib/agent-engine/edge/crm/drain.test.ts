@@ -22,6 +22,7 @@ it('org em ai_dispatch_mode=external: evento vira done SEM enfileirar job', asyn
     if (sql.includes('returning e.id')) return { rows: [event] };            // claim
     if (sql.includes("ai_dispatch_mode")) return { rows: [{ mode: 'external' }] }; // guard
     if (sql.includes('is_group')) return { rows: [{ is_group: false }] };
+    if (sql.includes('as answered')) return { rows: [{ id: event.payload.inbound_message_id, answered: false }] };
     return { rows: [] };                                                      // reaper / done
   });
   await drainTick({ query } as unknown as pg.Pool, knobs, log);
@@ -56,6 +57,7 @@ function poolFalso(
     if (sql.includes('ai_dispatch_mode')) return { rows: [{ mode: null }] };
     if (sql.includes('is_group')) return { rows: [{ is_group: false }] };
     if (sql.includes('tem_agente')) return { rows: [capacidade] };
+    if (sql.includes('as answered')) return { rows: [{ id: event.payload.inbound_message_id, answered: false }] };
     if (sql.includes('media_derived_status')) return { rows: [msgRow] };
     return { rows: [] };
   });
@@ -67,7 +69,7 @@ it('áudio ainda sem transcrição: turno é ADIADO, sem enfileirar job', async 
   process.env.__ESPERA__ = '1000'; // chegou há 1s — dentro do teto
   await drainTick(poolFalso({ type: 'audio', media_derived_status: null }, calls), knobs, log);
   expect(calls.some((s) => s.includes('media_derived_status'))).toBe(true);
-  expect(calls.some((s) => s.includes('job_queue'))).toBe(false);
+  expect(calls.some((s) => s.includes('insert into job_queue'))).toBe(false);
   expect(calls.some((s) => s.includes("status = 'pending'") && s.includes('next_attempt_at'))).toBe(true);
   expect(calls.some((s) => s.includes("status = 'done'"))).toBe(false);
 });

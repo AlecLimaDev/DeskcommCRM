@@ -13,7 +13,8 @@ const mockLoadAgent = vi.mocked(loadPublishedAgentConfig);
 const mockGetLeadContext = vi.mocked(getLeadContext);
 const mockRunModelCall = vi.mocked(runModelCall);
 
-const db = {} as never;
+const queryMock = vi.fn();
+const db = { query: queryMock } as never;
 const llmCfg = {} as never;
 const crmCfg = {} as never;
 
@@ -76,6 +77,7 @@ function contextResult(overrides: Partial<LeadContextResult & { ok: true }> = {}
 
 beforeEach(() => {
   vi.clearAllMocks();
+  queryMock.mockResolvedValue({ rows: [{ has_untranscribed_audio: false }] });
 });
 
 describe("generateDraftReply", () => {
@@ -199,6 +201,420 @@ describe("generateDraftReply", () => {
     const result = await generateDraftReply(db, llmCfg, crmCfg, input);
 
     expect(result).toEqual({ ok: false, reason: "empty" });
+  });
+
+  it("follow-up lê histórico ampliado e exige detalhe concreto sem envio automático", async () => {
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(
+      contextResult({
+        context: {
+          lead_id: input.leadId,
+          contact: { name: "Rafael", phone: null, email: null, tags: [], is_blocked: false },
+          conversation_id: input.conversationId,
+          last_human_decision: null,
+          messages: [
+            {
+              direction: "inbound",
+              body: "[Conteúdo derivado de um áudio recebido]\nQuero um portal de notícias com rádio.",
+              sent_at: "2026-07-22T10:00:00Z",
+            },
+            {
+              direction: "outbound",
+              body: "Vou preparar a proposta do portal.",
+              sent_at: "2026-07-22T10:05:00Z",
+            },
+          ],
+        },
+      }),
+    );
+    mockRunModelCall.mockResolvedValue({
+      result: {
+        text:
+          "[[ANCORA: portal de notícias com rádio]]\n" +
+          "Rafael, ainda faz sentido retomarmos o portal de notícias com rádio?",
+      },
+      callId: "call-followup",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      costCents: 1,
+      latencyMs: 1,
+    } as never);
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({
+      ok: true,
+      draft: "Rafael, ainda faz sentido retomarmos o portal de notícias com rádio?",
+    });
+    expect(mockGetLeadContext).toHaveBeenCalledWith(
+      db,
+      crmCfg,
+      expect.objectContaining({ conversationId: input.conversationId }),
+      { historyLimit: 120, maxTokens: 24_000 },
+    );
+    const runInput = mockRunModelCall.mock.calls[0]![2];
+    expect(runInput.system).toContain("MODO RASCUNHO DE FOLLOW-UP CONTEXTUAL");
+    expect(runInput.system).toContain("transcrição de áudio");
+    expect(runInput.system).toContain("Nunca escreva uma retomada genérica");
+    expect(runInput.system).toContain("ANCORA: expressão literal");
+    expect(runInput.system).not.toContain(AGENT.systemPrompt);
+    expect(runInput).not.toHaveProperty("tools");
+    expect(runInput).not.toHaveProperty("maxSteps");
+    expect(runInput.messages).toEqual(expect.arrayContaining([
+      expect.objectContaining({ content: expect.stringContaining("portal de notícias com rádio") }),
+    ]));
+  });
+
+  it("follow-up recusado pelo contexto não vira texto pronto para envio", async () => {
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(contextResult());
+    mockRunModelCall.mockResolvedValue({
+      result: { text: "  [[NAO_RECOMENDADO]]  " },
+      callId: "call-followup",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      costCents: 1,
+      latencyMs: 1,
+    } as never);
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({ ok: false, reason: "not_recommended" });
+  });
+
+  it("follow-up sem âncora literal comprovada não chega ao composer", async () => {
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(contextResult());
+    mockRunModelCall.mockResolvedValue({
+      result: { text: "Oi Rafael, ainda tem interesse?" },
+      callId: "call-generica",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      costCents: 1,
+      latencyMs: 1,
+    } as never);
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({ ok: false, reason: "not_contextual" });
+  });
+
+  it("follow-up não aceita âncora inventada ou ausente da mensagem recebida", async () => {
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(contextResult());
+    mockRunModelCall.mockResolvedValue({
+      result: {
+        text: "[[ANCORA: portal de notícias]]\nPodemos continuar o portal de notícias?",
+      },
+      callId: "call-inventada",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      costCents: 1,
+      latencyMs: 1,
+    } as never);
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({ ok: false, reason: "not_contextual" });
+  });
+
+  it("follow-up aceita pra/para sem perder a comprovação no histórico", async () => {
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(
+      contextResult({
+        context: {
+          lead_id: input.leadId,
+          contact: { name: "AA", phone: null, email: null, tags: [], is_blocked: false },
+          conversation_id: input.conversationId,
+          last_human_decision: null,
+          messages: [
+            {
+              direction: "inbound",
+              body: "Vc tem algum modelo pra rádio fm",
+              sent_at: "2026-09-01T11:31:07Z",
+            },
+          ],
+        },
+      }),
+    );
+    mockRunModelCall.mockResolvedValue({
+      result: {
+        text:
+          "[[ANCORA: modelo pra rádio fm]]\n" +
+          "Sobre o modelo para rádio FM, você já encontrou uma opção ou essa necessidade continua pendente?",
+      },
+      provider: "openai",
+      model: "gpt-5-mini",
+      usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      costCents: 1,
+      latencyMs: 1,
+    } as never);
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({
+      ok: true,
+      draft:
+        "Sobre o modelo para rádio FM, você já encontrou uma opção ou essa necessidade continua pendente?",
+    });
+    expect(mockRunModelCall).toHaveBeenCalledTimes(1);
+  });
+
+  it("follow-up aceita singular/plural simples mantendo os termos concretos", async () => {
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(
+      contextResult({
+        context: {
+          lead_id: input.leadId,
+          contact: { name: "Tião", phone: null, email: null, tags: [], is_blocked: false },
+          conversation_id: input.conversationId,
+          last_human_decision: null,
+          messages: [
+            {
+              direction: "inbound",
+              body: "Quero aprender a colocar músicas na rádio.",
+              sent_at: "2026-08-18T11:20:00Z",
+            },
+          ],
+        },
+      }),
+    );
+    mockRunModelCall.mockResolvedValue({
+      result: {
+        text:
+          "[[ANCORA: colocar músicas na rádio]]\n" +
+          "Sobre colocar música na rádio, você conseguiu resolver essa parte ou ela continua pendente?",
+      },
+      provider: "openai",
+      model: "gpt-5-mini",
+      usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      costCents: 1,
+      latencyMs: 1,
+    } as never);
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({
+      ok: true,
+      draft:
+        "Sobre colocar música na rádio, você conseguiu resolver essa parte ou ela continua pendente?",
+    });
+  });
+
+  it("follow-up não usa o enquadramento técnico da transcrição como contexto comercial", async () => {
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(
+      contextResult({
+        context: {
+          lead_id: input.leadId,
+          contact: { name: "Rafael", phone: null, email: null, tags: [], is_blocked: false },
+          conversation_id: input.conversationId,
+          last_human_decision: null,
+          messages: [
+            {
+              direction: "inbound",
+              type: "audio",
+              body:
+                "[Mídia do cliente: ele enviou um áudio e o sistema já processou o conteúdo pra você.]\n" +
+                "Conteúdo: Quero um portal de notícias com rádio.",
+              sent_at: "2026-07-22T10:00:00Z",
+            },
+          ],
+        },
+      }),
+    );
+    mockRunModelCall.mockResolvedValue({
+      result: {
+        text:
+          "[[ANCORA: sistema já processou]]\n" +
+          "Rafael, o sistema já processou. Podemos conversar?",
+      },
+      callId: "call-enquadramento",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      costCents: 1,
+      latencyMs: 1,
+    } as never);
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({ ok: false, reason: "not_contextual" });
+  });
+
+  it("follow-up rejeita fórmula genérica mesmo quando cita um assunto real", async () => {
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(
+      contextResult({
+        context: {
+          lead_id: input.leadId,
+          contact: { name: "Rafael", phone: null, email: null, tags: [], is_blocked: false },
+          conversation_id: input.conversationId,
+          last_human_decision: null,
+          messages: [
+            {
+              direction: "inbound",
+              body: "Quero um portal de notícias com rádio.",
+              sent_at: "2026-07-22T10:00:00Z",
+            },
+          ],
+        },
+      }),
+    );
+    mockRunModelCall.mockResolvedValue({
+      result: {
+        text:
+          "[[ANCORA: portal de notícias com rádio]]\n" +
+          "Rafael, passando para saber se ainda tem interesse no portal de notícias com rádio.",
+      },
+      callId: "call-formula",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      costCents: 1,
+      latencyMs: 1,
+    } as never);
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({ ok: false, reason: "not_contextual" });
+  });
+
+  it("follow-up não oferece atendimento presencial ou sessão remota", async () => {
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(
+      contextResult({
+        context: {
+          lead_id: input.leadId,
+          contact: { name: "Tião", phone: null, email: null, tags: [], is_blocked: false },
+          conversation_id: input.conversationId,
+          last_human_decision: null,
+          messages: [
+            {
+              direction: "inbound",
+              body: "Quero migrar do Adobe para o OBS Studio.",
+              sent_at: "2026-07-22T10:00:00Z",
+            },
+          ],
+        },
+      }),
+    );
+    mockRunModelCall.mockResolvedValue({
+      result: {
+        text:
+          "[[ANCORA: migrar do Adobe para o OBS Studio]]\n" +
+          "Você prefere atendimento presencial ou uma sessão remota para migrar do Adobe para o OBS Studio?",
+      },
+      callId: "call-modalidade-proibida",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      costCents: 1,
+      latencyMs: 1,
+    } as never);
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({ ok: false, reason: "not_contextual" });
+    const runInput = mockRunModelCall.mock.calls[0]![2];
+    expect(runInput.system).toContain("Não ofereça nem pergunte sobre atendimento presencial");
+    expect(runInput.system).toContain("você conseguiu resolver essa parte");
+  });
+
+  it("follow-up refaz uma vez a saída recusada e aceita a correção contextual", async () => {
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(
+      contextResult({
+        context: {
+          lead_id: input.leadId,
+          contact: { name: "Tião", phone: "+5511999999999", is_blocked: false },
+          messages: [
+            {
+              id: "m-in-1",
+              direction: "inbound",
+              body: "não consigo operar o painel sozinho",
+              message_type: "text",
+              created_at: "2026-08-18T11:20:00.000Z",
+            },
+          ],
+          recent_orders: [],
+        },
+      }),
+    );
+    mockRunModelCall
+      .mockResolvedValueOnce({
+        result: {
+          text: "[[ANCORA: operar o painel sozinho]]\nPrefere atendimento presencial ou uma sessão remota?",
+        },
+        provider: "openai",
+        model: "gpt-5-mini",
+        usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        costCents: 1,
+        latencyMs: 1,
+      } as never)
+      .mockResolvedValueOnce({
+        result: {
+          text: "[[ANCORA: operar o painel sozinho]]\nTião, você conseguiu avançar para operar o painel sozinho ou essa necessidade continua pendente?",
+        },
+        provider: "openai",
+        model: "gpt-5-mini",
+        usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        costCents: 1,
+        latencyMs: 1,
+      } as never);
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({
+      ok: true,
+      draft:
+        "Tião, você conseguiu avançar para operar o painel sozinho ou essa necessidade continua pendente?",
+    });
+    expect(mockRunModelCall).toHaveBeenCalledTimes(2);
+    expect(mockRunModelCall.mock.calls[1]?.[2].purpose).toBe("draft_suggestion_repair");
+    expect(mockRunModelCall.mock.calls[1]?.[2].system).toContain("CORREÇÃO OBRIGATÓRIA");
+    expect(mockRunModelCall.mock.calls[1]?.[2].system).not.toContain(AGENT.systemPrompt);
+  });
+
+  it("follow-up não ignora áudio recebido ainda sem transcrição", async () => {
+    queryMock.mockResolvedValue({ rows: [{ has_untranscribed_audio: true }] });
+    mockLoadAgent.mockResolvedValue(AGENT);
+    mockGetLeadContext.mockResolvedValue(
+      contextResult({
+        context: {
+          lead_id: input.leadId,
+          contact: { name: "Rafael", phone: null, email: null, tags: [], is_blocked: false },
+          conversation_id: input.conversationId,
+          last_human_decision: null,
+          messages: [
+            {
+              direction: "inbound",
+              type: "audio",
+              body: "[audio]",
+              sent_at: "2026-07-22T10:00:00Z",
+            },
+            {
+              direction: "outbound",
+              body: "Vou verificar seu projeto.",
+              sent_at: "2026-07-22T10:05:00Z",
+            },
+          ],
+        },
+      }),
+    );
+
+    const result = await generateDraftReply(db, llmCfg, crmCfg, { ...input, mode: "followup" });
+
+    expect(result).toEqual({ ok: false, reason: "untranscribed_audio" });
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.stringContaining("media_derived_text"),
+      [input.tenantId, input.conversationId],
+    );
+    expect(mockRunModelCall).not.toHaveBeenCalled();
   });
 });
 

@@ -9,6 +9,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { type NextRequest } from "next/server";
+import { z } from "zod";
 
 import { generateDraftReply, type DraftReplyResult } from "@/lib/agent-engine/agent/draft-reply";
 import { getRequestPool } from "@/lib/agent-engine/db/request-pool";
@@ -32,15 +33,32 @@ const REASON_TO_RESPONSE: Record<
   no_agent: ["no_agent", "Nenhum agente publicado para sugerir resposta.", 422],
   blocked: ["blocked", "Contato bloqueado/anonimizado.", 422],
   empty: ["empty", "A IA não gerou um rascunho.", 422],
+  untranscribed_audio: [
+    "untranscribed_audio",
+    "Há áudio recebido ainda não transcrito. Ouça ou transcreva antes de preparar o follow-up.",
+    422,
+  ],
+  not_contextual: [
+    "not_contextual",
+    "A IA não encontrou uma retomada comprovadamente ligada ao histórico desta pessoa.",
+    422,
+  ],
+  not_recommended: ["not_recommended", "Esta conversa não deve receber follow-up agora.", 422],
   error: ["internal_error", "Erro ao gerar rascunho.", 500],
 };
 
-export async function POST(_req: NextRequest, { params }: RouteParams): Promise<Response> {
+const Body = z.object({ mode: z.enum(["reply", "followup"]).default("reply") }).strict();
+
+export async function POST(req: NextRequest, { params }: RouteParams): Promise<Response> {
   const requestId = randomUUID();
   const authz = await requireRole("agent", { requestId, resource: "conversations" });
   if (!authz.ok) return authz.response;
   const { org } = authz;
   const { id } = await params;
+  const parsed = Body.safeParse(await req.json().catch(() => ({})));
+  if (!parsed.success) {
+    return fail("invalid_body", "mode deve ser reply ou followup.", 400, { requestId });
+  }
 
   const supabase = await createClient();
   const { data: conv } = await supabase
@@ -77,6 +95,7 @@ export async function POST(_req: NextRequest, { params }: RouteParams): Promise<
       leadId: conv.contact_id,
       conversationId: conv.id,
       channelSessionId: conv.channel_session_id,
+      mode: parsed.data.mode,
     },
   );
 

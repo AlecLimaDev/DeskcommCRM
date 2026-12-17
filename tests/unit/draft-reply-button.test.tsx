@@ -34,7 +34,11 @@ describe("DraftReplyButton", () => {
     fireEvent.click(btn);
 
     await waitFor(() =>
-      expect(postMock).toHaveBeenCalledWith("/api/v1/conversations/conv-1/draft-reply", {}),
+      expect(postMock).toHaveBeenCalledWith(
+        "/api/v1/conversations/conv-1/draft-reply",
+        { mode: "reply" },
+        { timeoutMs: 90_000, maxAttempts: 1 },
+      ),
     );
     await waitFor(() => expect(btn).toBeDisabled());
     expect(btn).toHaveAttribute("aria-busy", "true");
@@ -57,5 +61,23 @@ describe("DraftReplyButton", () => {
   it("disabled prop desabilita o botão", () => {
     render(wrap(<DraftReplyButton conversationId="conv-1" onDraft={vi.fn()} disabled />));
     expect(screen.getByRole("button", { name: "Sugerir resposta" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Sugerir follow-up contextual" })).toBeDisabled();
+  });
+
+  it("follow-up usa o modo contextual e só preenche o composer", async () => {
+    postMock.mockResolvedValue({ data: { draft: "Mensagem específica para o projeto." } });
+    const onDraft = vi.fn();
+
+    render(wrap(<DraftReplyButton conversationId="conv-2" onDraft={onDraft} />));
+    fireEvent.click(screen.getByRole("button", { name: "Sugerir follow-up contextual" }));
+
+    await waitFor(() =>
+      expect(postMock).toHaveBeenCalledWith(
+        "/api/v1/conversations/conv-2/draft-reply",
+        { mode: "followup" },
+        { timeoutMs: 90_000, maxAttempts: 1 },
+      ),
+    );
+    await waitFor(() => expect(onDraft).toHaveBeenCalledWith("Mensagem específica para o projeto."));
   });
 });

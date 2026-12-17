@@ -120,6 +120,8 @@ import {
   type JailbreakLevel,
 } from '../guardrails/jailbreak/classifier';
 import { camadaLigada, lerCamadasDaOrg } from '../guardrails/camadas-da-org';
+import { inboundIsCurrent } from './inbound-current';
+import { createReplyGuard } from './reply-guard';
 
 /**
  * Superfície ESTÁTICA das tools do agente (description + inputSchema) — parte do
@@ -2004,6 +2006,22 @@ export async function runAgentTurn(
     });
   }
 
+  if (job.kind === 'inbound_turn') {
+    const payload = inboundTurnPayloadSchema.parse(job.payload);
+    const guardReply = createReplyGuard(pool, {
+      organizationId: tenantId, conversationId: input.conversationId,
+      messageId: payload.inbound_message_id, jobId: job.id,
+    }, () => outcomes.some(o => o.kind === 'sent' || o.kind === 'already_sent' || o.kind === 'queued'));
+    for (const name of ['send_message', 'send_template']) {
+      const definition = rawTools[name];
+      const execute = definition?.execute;
+      if (definition && execute) rawTools[name] = {
+        ...definition,
+        execute: (args, options) => guardReply(async () => execute(args, options)),
+      };
+    }
+  }
+
   // Circuit breaker de tools (F2-15): estado no closure DESTA invocação — zera
   // entre runs por construção (mesma garantia de isolamento do resto do run).
   const tools = wrapToolsWithBreaker(rawTools, {
@@ -2439,6 +2457,14 @@ export async function runAgentTurn(
 export function createInboundTurnHandler(deps: InboundTurnDeps) {
   return async (job: JobRow, pool: pg.Pool, ctx: { workerId: string }): Promise<void> => {
     const payload = inboundTurnPayloadSchema.parse(job.payload);
+    if (!(await inboundIsCurrent(pool, {
+      organizationId: job.organization_id, conversationId: payload.conversation_id,
+      // Sem excluir o próprio job: em retry após envio aceito, encerra antes do LLM.
+      messageId: payload.inbound_message_id,
+    }))) {
+      deps.log.info('turno inbound superado ou respondido — ignorado sem gasto', { job_id: job.id });
+      return;
+    }
     await runAgentTurn(deps, job, pool, ctx, {
       channelSessionId: payload.channel_session_id,
       conversationId: payload.conversation_id,

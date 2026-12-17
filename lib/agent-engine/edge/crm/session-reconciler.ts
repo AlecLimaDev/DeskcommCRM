@@ -68,10 +68,28 @@ export async function reconcileSessions(
   let fixed = 0;
   for (const s of sessions) {
     const { rows } = await pool.query<{ id: string; status: string }>(
-      `update channel_sessions
-       set status = $2, updated_at = now()
-       where waha_session_name = $1 and status is distinct from $2
-       returning id, status`,
+      `with matched as (
+         select id, organization_id
+         from channel_sessions
+         where waha_session_name = $1
+       ), session_update as (
+         update channel_sessions cs
+         set status = $2, updated_at = now()
+         from matched m
+         where cs.id = m.id and cs.status is distinct from $2
+         returning cs.id, cs.status
+       ), health_update as (
+         update channel_session_health h
+         set status = $2, status_changed_at = now(), updated_at = now()
+         from matched m
+         where h.organization_id = m.organization_id
+           and h.channel_session_id = m.id
+           and h.status is distinct from $2
+         returning h.channel_session_id as id, h.status
+       )
+       select id, status from session_update
+       union
+       select id, status from health_update`,
       [s.name, s.status],
     );
     for (const row of rows) {

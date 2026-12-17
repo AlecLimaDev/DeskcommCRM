@@ -271,12 +271,20 @@ export async function runModelCall(db: pg.Pool, cfg: LlmEdgeConfig, input: RunMo
   const latencyMs = Date.now() - startedAt;
 
   const usage = {
-    inputTokens: result.usage.inputTokens ?? 0,
-    outputTokens: result.usage.outputTokens ?? 0,
-    cacheReadTokens: result.usage.inputTokenDetails.cacheReadTokens ?? 0,
-    cacheWriteTokens: result.usage.inputTokenDetails.cacheWriteTokens ?? 0,
+    inputTokens: result.totalUsage.inputTokens ?? 0,
+    outputTokens: result.totalUsage.outputTokens ?? 0,
+    cacheReadTokens: result.totalUsage.inputTokenDetails.cacheReadTokens ?? 0,
+    cacheWriteTokens: result.totalUsage.inputTokenDetails.cacheWriteTokens ?? 0,
   };
-  const cost = costCents(model, usage);
+  // `usage` era apenas o ÚLTIMO step: ferramentas e raciocínio anteriores
+  // desapareciam do consumo. Soma por step preserva também faixas de contexto.
+  const stepCosts = result.steps.map(step => costCents(model, {
+    inputTokens: step.usage.inputTokens ?? 0,
+    outputTokens: step.usage.outputTokens ?? 0,
+    cacheReadTokens: step.usage.inputTokenDetails.cacheReadTokens ?? 0,
+    cacheWriteTokens: step.usage.inputTokenDetails.cacheWriteTokens ?? 0,
+  }));
+  const cost = stepCosts.some(value => value === null) ? null : stepCosts.reduce<number>((sum, value) => sum + (value ?? 0), 0);
 
   const { rows } = await db.query<{ id: string }>(
     `insert into llm_calls

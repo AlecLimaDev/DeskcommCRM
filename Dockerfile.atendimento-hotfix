@@ -1,0 +1,7 @@
+# Hotfix restrito à mesma imagem ARM64 em produção. Sem alterar dependências.
+ARG BASE_IMAGE=deskcomm-worker-local:oracle-arm64
+FROM ${BASE_IMAGE}
+COPY lib/agent-engine/agent/inbound-turn.ts lib/agent-engine/agent/inbound-current.ts lib/agent-engine/agent/reply-guard.ts ./lib/agent-engine/agent/
+COPY lib/agent-engine/edge/crm/drain.ts ./lib/agent-engine/edge/crm/
+COPY lib/agent-engine/edge/crm/session-reconciler.ts ./lib/agent-engine/edge/crm/
+COPY lib/agent-engine/edge/llm/pricing.ts lib/agent-engine/edge/llm/run-model-call.ts ./lib/agent-engine/edge/llm/

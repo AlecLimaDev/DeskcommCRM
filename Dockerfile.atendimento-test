@@ -1,0 +1,4 @@
+FROM deskcomm-worker-atendimento:20260909
+RUN apk add --no-cache bash docker-cli git
+COPY . .
+RUN git config --global --add safe.directory /app

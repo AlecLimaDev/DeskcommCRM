@@ -10,6 +10,8 @@ Se você roda o DeskcommCRM numa VPS, **leia a seção da versão para a qual es
 
 ### Corrigido
 
+- A IA fica pausada quando alguém assume o atendimento ou envia uma resposta
+  pelo painel ou pelo WhatsApp. Use **Devolver ao automático** para retomar.
 - O detalhe de “Outro motivo” ao marcar um negócio como perdido deixa de causar
   erro de validação. O código da perda permanece `other`, e a explicação informada
   é preservada na linha do tempo do negócio.

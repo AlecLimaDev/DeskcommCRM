@@ -1,0 +1,4 @@
+services:
+  worker:
+    image: deskcomm-worker-atendimento:20260909
+    pull_policy: never

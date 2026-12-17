@@ -19,8 +19,35 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { runModelCall } from "@/lib/agent-engine/edge/llm/run-model-call";
+import { tool } from "@/lib/agent-engine/edge/llm/run-model-call";
+import { createFakeRegistry } from "@/lib/agent-engine/edge/llm/providers";
+import { z } from 'zod';
 
 const ORG = "22222222-2222-4222-8222-222222222222";
+
+it('registra todos os steps de ferramentas, e não só a última chamada', async () => {
+  const { pool, inserts } = poolQueGrava();
+  let step = 0;
+  const registry = createFakeRegistry(async () => ({
+    content: ++step === 1
+      ? [{ type: 'tool-call', toolCallId: 't1', toolName: 'lookup', input: '{}' }]
+      : [{ type: 'text', text: 'ok' }],
+    finishReason: { unified: step === 1 ? 'tool-calls' : 'stop', raw: undefined },
+    usage: {
+      inputTokens: { total: 100, noCache: 80, cacheRead: 20, cacheWrite: 0 },
+      outputTokens: { total: 10, text: 5, reasoning: 5 },
+    }, warnings: [],
+  }));
+  const result = await runModelCall(pool, cfg, {
+    tenantId: ORG,model:'gpt-5.6-luna',messages:[{role:'user',content:'teste'}],maxSteps:2,
+    tools: {lookup:tool({description:'Teste',inputSchema:z.object({}),execute:async()=>({ok:true})})},
+  }, {registry});
+  expect(result.usage.inputTokens).toBe(200);
+  expect(result.usage.outputTokens).toBe(20);
+  expect(result.usage.cacheReadTokens).toBe(40);
+  expect(inserts[0]?.params[7]).toBe(200);
+  expect(result.costCents).toBeCloseTo(0.00568);
+});
 
 function poolQueGrava() {
   const inserts: Array<{ sql: string; params: unknown[] }> = [];
